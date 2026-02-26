@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+
+## #ddev-generated: If you want to edit and own this file, remove this line.
+## Description: Configure the remote server connection for ddev update-db
+## Usage: update-db-setup
+## Example: ddev update-db-setup
+
+set -eu -o pipefail
+
+ENV_FILE="${DDEV_APPROOT}/.ddev/.env.typo3-db-pull"
+
+if [ -f "${ENV_FILE}" ]; then
+    echo "Current configuration:"
+    echo ""
+    source "${ENV_FILE}"
+    echo "    SSH user:    ${SSH_USER:-not set}"
+    echo "    Server IP:   ${SERVER_IP:-not set}"
+    echo "    SSH port:    ${SSH_PORT:-22}"
+    echo "    Remote path: ${REMOTE_PATH:-not set}"
+    echo ""
+fi
+
+printf "SSH user [${SSH_USER:-deployer}]: " && read INPUT_SSH_USER
+SSH_USER="${INPUT_SSH_USER:-${SSH_USER:-deployer}}"
+
+printf "Server IP or hostname [${SERVER_IP:-}]: " && read INPUT_SERVER_IP
+SERVER_IP="${INPUT_SERVER_IP:-${SERVER_IP:-}}"
+
+printf "SSH port [${SSH_PORT:-22}]: " && read INPUT_SSH_PORT
+SSH_PORT="${INPUT_SSH_PORT:-${SSH_PORT:-22}}"
+
+printf "Remote TYPO3 project path [${REMOTE_PATH:-}]: " && read INPUT_REMOTE_PATH
+REMOTE_PATH="${INPUT_REMOTE_PATH:-${REMOTE_PATH:-}}"
+
+if [ -z "${SERVER_IP}" ] || [ -z "${REMOTE_PATH}" ]; then
+    echo ""
+    echo "ERROR: Server IP and remote path are required."
+    exit 1
+fi
+
+# Validate SSH port is numeric
+if ! [[ "${SSH_PORT}" =~ ^[0-9]+$ ]]; then
+    echo ""
+    echo "ERROR: SSH port must be a number."
+    exit 1
+fi
+
+ddev dotenv set .ddev/.env.typo3-db-pull \
+    --ssh-user="${SSH_USER}" \
+    --server-ip="${SERVER_IP}" \
+    --ssh-port="${SSH_PORT}" \
+    --remote-path="${REMOTE_PATH}"
+
+echo ""
+echo "==> Testing SSH connection to ${SSH_USER}@${SERVER_IP} (port ${SSH_PORT})..."
+
+if ssh -p "${SSH_PORT}" -o ConnectTimeout=5 -q "${SSH_USER}@${SERVER_IP}" exit 2>/dev/null; then
+    echo "    SSH connection successful!"
+else
+    echo "    WARNING: SSH connection failed. Please check your credentials and SSH key setup."
+fi
+
+echo ""
+echo "Configuration saved! Run 'ddev update-db' to pull the production database."

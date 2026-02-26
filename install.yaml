@@ -1,0 +1,22 @@
+name: typo3-db-pull
+
+ddev_version_constraint: '>= v1.23.5'
+
+project_files:
+  - commands/host/update-db
+  - commands/host/update-db-setup
+
+post_install_actions:
+  - chmod +x commands/host/update-db
+  - chmod +x commands/host/update-db-setup
+  - |
+    #ddev-description:Show setup instructions
+    echo ""
+    echo "Add-on installed! Run 'ddev update-db-setup' to configure your remote server."
+    echo "Then run 'ddev update-db' to pull the production database."
+
+removal_actions:
+  - |
+    if [ -f .env.typo3-db-pull ]; then
+      rm -f .env.typo3-db-pull
+    fi

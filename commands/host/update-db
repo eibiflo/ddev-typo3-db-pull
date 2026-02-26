@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+
+## #ddev-generated: If you want to edit and own this file, remove this line.
+## Description: Pull the production TYPO3 database into the local DDEV environment
+## Usage: update-db [flags]
+## Example: ddev update-db\nddev update-db --skip-import
+## Flags: [{"Name":"skip-import","Type":"bool","Usage":"Only download the dump without importing into DDEV"}]
+
+set -eu -o pipefail
+
+# Parse flags
+SKIP_IMPORT=false
+for arg in "$@"; do
+    case "${arg}" in
+        --skip-import) SKIP_IMPORT=true ;;
+    esac
+done
+
+START_TIME=$(date +%s)
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+ENV_FILE="${DDEV_APPROOT}/.ddev/.env.typo3-db-pull"
+
+if [ ! -f "${ENV_FILE}" ]; then
+    echo "ERROR: Configuration not found at ${ENV_FILE}"
+    echo ""
+    echo "Run 'ddev update-db-setup' to configure your remote server."
+    exit 1
+fi
+
+source "${ENV_FILE}"
+
+# Validate required variables
+for VAR in SSH_USER SERVER_IP REMOTE_PATH; do
+    if [ -z "${!VAR:-}" ]; then
+        echo "ERROR: ${VAR} is not set in ${ENV_FILE}"
+        echo "Run 'ddev update-db-setup' to reconfigure."
+        exit 1
+    fi
+done
+
+REMOTE_SERVER="${SSH_USER}@${SERVER_IP}"
+SSH_PORT="${SSH_PORT:-22}"
+SSH_OPTS=(-o ConnectTimeout=10 -p "${SSH_PORT}")
+DUMP_FILE="${DDEV_APPROOT}/.ddev/.downloads/db.sql.gz"
+
+# ---------------------------------------------------------------------------
+# Step 1: Read DB credentials from remote TYPO3 config (for display only)
+# ---------------------------------------------------------------------------
+
+echo "==> Reading database credentials from remote TYPO3 configuration..."
+echo "    Server: ${REMOTE_SERVER} (port ${SSH_PORT})"
+echo "    Path:   ${REMOTE_PATH}"
+echo ""
+
+# The remote PHP script outputs key=value lines (no password included).
+DB_INFO=$(ssh "${SSH_OPTS[@]}" "${REMOTE_SERVER}" "cd \"${REMOTE_PATH}\" && php" << 'TYPO3_PHP'
+<?php
+$GLOBALS["TYPO3_CONF_VARS"] = require "config/system/settings.php";
+if (file_exists("config/system/additional.php")) require "config/system/additional.php";
+$db = $GLOBALS["TYPO3_CONF_VARS"]["DB"]["Connections"]["Default"];
+echo "DB_HOST=" . $db["host"] . "\n";
+echo "DB_NAME=" . $db["dbname"] . "\n";
+echo "DB_USER=" . $db["user"] . "\n";
+echo "DB_PORT=" . ($db["port"] ?? 3306) . "\n";
+TYPO3_PHP
+)
+
+# Parse key=value output — handles SSH banners gracefully (unknown lines are ignored)
+DB_HOST="" DB_NAME="" DB_USER="" DB_PORT=""
+while IFS='=' read -r key value; do
+    case "${key}" in
+        DB_HOST) DB_HOST="${value}" ;;
+        DB_NAME) DB_NAME="${value}" ;;
+        DB_USER) DB_USER="${value}" ;;
+        DB_PORT) DB_PORT="${value}" ;;
+    esac
+done <<< "${DB_INFO}"
+
+if [ -z "${DB_NAME}" ] || [ -z "${DB_USER}" ]; then
+    echo "ERROR: Could not read database credentials from remote server."
+    echo "       Make sure config/system/settings.php (or additional.php) contains valid DB settings."
+    exit 1
+fi
+
+echo "    Host:     ${DB_HOST}"
+echo "    Database: ${DB_NAME}"
+echo "    User:     ${DB_USER}"
+echo "    Port:     ${DB_PORT}"
+echo ""
+
+# ---------------------------------------------------------------------------
+# Step 2: Dump production database via SSH
+# ---------------------------------------------------------------------------
+
+mkdir -p "$(dirname "${DUMP_FILE}")"
+
+echo "==> Dumping production database via SSH (no table locking)..."
+echo "    Pass 1: All table structures (no data)..."
+echo "    Pass 2: Data for all tables except skipped ones..."
+
+# Self-contained PHP script that reads the TYPO3 config directly on the remote
+# server. The heredoc is quoted ('REMOTE_DUMP_SCRIPT') so bash does NOT expand
+# any variables — this eliminates credential injection via shell expansion.
+ssh "${SSH_OPTS[@]}" "${REMOTE_SERVER}" "cd \"${REMOTE_PATH}\" && php" << 'REMOTE_DUMP_SCRIPT' > "${DUMP_FILE}"
+<?php
+$GLOBALS["TYPO3_CONF_VARS"] = require "config/system/settings.php";
+if (file_exists("config/system/additional.php")) require "config/system/additional.php";
+$db = $GLOBALS["TYPO3_CONF_VARS"]["DB"]["Connections"]["Default"];
+
+$host   = escapeshellarg($db["host"]);
+$port   = escapeshellarg($db["port"] ?? 3306);
+$user   = escapeshellarg($db["user"]);
+$dbname = escapeshellarg($db["dbname"]);
+
+// Pass password safely via environment variable (avoids process list exposure)
+putenv("MYSQL_PWD=" . $db["password"]);
+
+// TYPO3 tables to skip data for (structure is always kept)
+$ignoreTables = [
+    "sys_log",
+    "sys_history",
+    "be_sessions",
+    "fe_sessions",
+    "sys_refindex",
+    "cache_treelist",
+];
+
+$common = "--single-transaction --quick --skip-lock-tables --no-tablespaces -h {$host} -P {$port} -u {$user}";
+
+$ignore = "";
+foreach ($ignoreTables as $table) {
+    $ignore .= " --ignore-table=" . escapeshellarg($db["dbname"] . "." . $table);
+}
+
+// Pass 1: structure only, Pass 2: data only (without ignored tables)
+$cmd = "(mysqldump {$common} --no-data {$dbname} && mysqldump {$common} --no-create-info {$ignore} {$dbname}) | gzip";
+
+$proc = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, null, null);
+fpassthru($pipes[1]);
+fclose($pipes[1]);
+$stderr = stream_get_contents($pipes[2]);
+fclose($pipes[2]);
+$exitCode = proc_close($proc);
+
+if ($exitCode !== 0) {
+    fwrite(STDERR, $stderr);
+    exit($exitCode);
+}
+REMOTE_DUMP_SCRIPT
+
+# Validate dump file
+if [ ! -s "${DUMP_FILE}" ]; then
+    echo "ERROR: Dump file is empty. The database dump may have failed."
+    echo "       Check your SSH connection and remote database access."
+    rm -f "${DUMP_FILE}"
+    exit 1
+fi
+
+DUMP_SIZE=$(du -h "${DUMP_FILE}" | cut -f1)
+echo "    Dump size: ${DUMP_SIZE}"
+echo "    Saved to:  ${DUMP_FILE}"
+echo ""
+
+# ---------------------------------------------------------------------------
+# Step 3: Import into DDEV
+# ---------------------------------------------------------------------------
+
+if [ "${SKIP_IMPORT}" = "true" ]; then
+    ELAPSED=$(( $(date +%s) - START_TIME ))
+    echo "==> Skipping import (--skip-import). Dump file ready at:"
+    echo "    ${DUMP_FILE}"
+    echo ""
+    echo "==> Done in ${ELAPSED}s."
+    exit 0
+fi
+
+echo "==> Importing database into DDEV..."
+ddev import-db --file="${DUMP_FILE}"
+
+ELAPSED=$(( $(date +%s) - START_TIME ))
+echo ""
+echo "==> Done in ${ELAPSED}s! Production database has been imported successfully."
